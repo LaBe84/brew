@@ -323,6 +323,65 @@ def mdls_value(app_path: str, attribute: str) -> str:
         return ""
 
 
+def get_last_used(app_path: Path, bundle_id: str) -> str:
+    """
+    Try multiple sources to find when an app was last used.
+    macOS updates these locations on every launch.
+    """
+    candidates: list[float] = []
+
+    # 1. Spotlight metadata on the bundle
+    raw = mdls_value(str(app_path), "kMDItemLastUsedDate")
+    if raw:
+        try:
+            dt = datetime.strptime(raw.split("+")[0].strip(), "%Y-%m-%d %H:%M:%S")
+            candidates.append(dt.timestamp())
+        except ValueError:
+            pass
+
+    home = Path.home()
+
+    # 2. App sandbox container (updated on every launch)
+    if bundle_id:
+        container = home / "Library" / "Containers" / bundle_id
+        if container.exists():
+            try:
+                candidates.append(container.stat().st_mtime)
+            except OSError:
+                pass
+
+        # 3. Preferences plist (written to on quit)
+        prefs = home / "Library" / "Preferences" / f"{bundle_id}.plist"
+        if prefs.exists():
+            try:
+                candidates.append(prefs.stat().st_mtime)
+            except OSError:
+                pass
+
+        # 4. Application support folder
+        app_support = home / "Library" / "Application Support" / bundle_id
+        if app_support.exists():
+            try:
+                candidates.append(app_support.stat().st_mtime)
+            except OSError:
+                pass
+
+    # 5. App name fallback in Application Support
+    app_name = app_path.stem
+    app_support_named = home / "Library" / "Application Support" / app_name
+    if app_support_named.exists():
+        try:
+            candidates.append(app_support_named.stat().st_mtime)
+        except OSError:
+            pass
+
+    if not candidates:
+        return "Never recorded"
+
+    latest = max(candidates)
+    return datetime.fromtimestamp(latest).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def read_info_plist(app_path: str) -> dict:
     plist_path = Path(app_path) / "Contents" / "Info.plist"
     try:
@@ -382,11 +441,8 @@ def scan_applications() -> pd.DataFrame:
         if not description:
             description = plist.get("CFBundleIdentifier", "")
 
-        last_used_raw = mdls_value(str(app_path), "kMDItemLastUsedDate")
-        if last_used_raw:
-            last_used = last_used_raw.split("+")[0].strip().replace("T", " ")
-        else:
-            last_used = "Never recorded"
+        bundle_id = plist.get("CFBundleIdentifier", "")
+        last_used = get_last_used(app_path, bundle_id)
 
         try:
             size_bytes = sum(
