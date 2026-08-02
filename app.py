@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import re
+import plistlib
 import hashlib
+import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -277,6 +279,176 @@ def save_excel(df: pd.DataFrame) -> Path:
 
 
 # ---------------------------------------------------------------------------
+# Applications scanner
+# ---------------------------------------------------------------------------
+
+APP_CATEGORIES = {
+    "productivity": ["word", "excel", "powerpoint", "pages", "numbers", "keynote",
+                     "notion", "obsidian", "evernote", "bear", "craft", "devonthink",
+                     "onenote", "todoist", "things", "omnifocus", "reminders"],
+    "communication": ["mail", "outlook", "spark", "airmail", "slack", "teams",
+                      "zoom", "facetime", "messages", "telegram", "whatsapp",
+                      "discord", "skype"],
+    "browser": ["safari", "chrome", "firefox", "edge", "arc", "brave", "opera"],
+    "developer": ["xcode", "terminal", "iterm", "vscode", "code", "sublime",
+                  "pycharm", "intellij", "vim", "emacs", "github", "sourcetree",
+                  "tower", "sequel", "tableplus", "postico", "insomnia", "postman"],
+    "media": ["vlc", "infuse", "plex", "iina", "quicktime", "itunes", "music",
+              "spotify", "podcast", "garageband", "logic", "audacity", "handbrake",
+              "ffmpeg"],
+    "creative": ["photoshop", "illustrator", "affinity", "figma", "sketch",
+                 "canva", "pixelmator", "acorn", "gimp", "inkscape", "lightroom",
+                 "capture", "luminar", "screenflow", "final cut", "davinci",
+                 "resolve", "premiere"],
+    "utility": ["alfred", "raycast", "bartender", "cleanmymac", "istatmenus",
+                "bettertouchtool", "popclip", "hazel", "keyboard maestro",
+                "1password", "bitwarden", "lastpass", "appcleaner", "onyx",
+                "amphetamine", "magnet", "rectangle", "moom", "dropzone"],
+    "cloud & backup": ["dropbox", "onedrive", "google drive", "icloud", "backblaze",
+                       "carbon copy", "superduper", "time machine", "arq"],
+    "system": ["finder", "system preferences", "system settings", "activity monitor",
+               "disk utility", "console", "keychain", "migration assistant",
+               "boot camp", "virtualization", "parallels", "vmware", "utm"],
+}
+
+def mdls_value(app_path: str, attribute: str) -> str:
+    try:
+        result = subprocess.run(
+            ["mdls", "-name", attribute, "-raw", app_path],
+            capture_output=True, text=True, timeout=5
+        )
+        val = result.stdout.strip()
+        return "" if val in ("(null)", "") else val
+    except Exception:
+        return ""
+
+
+def read_info_plist(app_path: str) -> dict:
+    plist_path = Path(app_path) / "Contents" / "Info.plist"
+    try:
+        with open(plist_path, "rb") as f:
+            return plistlib.load(f)
+    except Exception:
+        return {}
+
+
+def guess_category(name: str) -> str:
+    lower = name.lower()
+    for category, keywords in APP_CATEGORIES.items():
+        if any(kw in lower for kw in keywords):
+            return category.title()
+    return "Other"
+
+
+def scan_applications() -> pd.DataFrame:
+    search_dirs = [
+        Path("/Applications"),
+        Path.home() / "Applications",
+    ]
+
+    app_paths: list[Path] = []
+    for d in search_dirs:
+        if d.exists():
+            app_paths.extend(d.glob("*.app"))
+            app_paths.extend(d.glob("*/*.app"))
+
+    app_paths = sorted(set(app_paths), key=lambda p: p.name.lower())
+
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    total = len(app_paths)
+    records: list[dict] = []
+
+    for idx, app_path in enumerate(app_paths):
+        name = app_path.stem
+        status_text.text(f"Scanning ({idx + 1}/{total}): {name}")
+        progress_bar.progress((idx + 1) / total)
+
+        plist = read_info_plist(str(app_path))
+
+        version = (
+            plist.get("CFBundleShortVersionString")
+            or plist.get("CFBundleVersion")
+            or mdls_value(str(app_path), "kMDItemVersion")
+            or "Unknown"
+        )
+
+        description = (
+            plist.get("CFBundleGetInfoString")
+            or plist.get("NSHumanReadableCopyright")
+            or mdls_value(str(app_path), "kMDItemDescription")
+            or ""
+        )
+        if not description:
+            description = plist.get("CFBundleIdentifier", "")
+
+        last_used_raw = mdls_value(str(app_path), "kMDItemLastUsedDate")
+        if last_used_raw:
+            last_used = last_used_raw.split("+")[0].strip().replace("T", " ")
+        else:
+            last_used = "Never recorded"
+
+        try:
+            size_bytes = sum(
+                f.stat().st_size
+                for f in app_path.rglob("*")
+                if f.is_file()
+            )
+            size_mb = round(size_bytes / 1_048_576, 1)
+        except (OSError, PermissionError):
+            size_mb = 0.0
+
+        records.append({
+            "App Name":      name,
+            "Version":       version,
+            "Category":      guess_category(name),
+            "Description":   description,
+            "Last Used":     last_used,
+            "Size (MB)":     size_mb,
+            "Path":          str(app_path),
+        })
+
+    progress_bar.empty()
+    status_text.empty()
+    return pd.DataFrame(records)
+
+
+def save_apps_excel(df: pd.DataFrame) -> Path:
+    desktop = Path.home() / "Desktop"
+    output_path = desktop / "applications_audit.xlsx"
+    if output_path.exists():
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = desktop / f"applications_audit_{ts}.xlsx"
+
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Applications")
+        ws = writer.sheets["Applications"]
+
+        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True)
+        never_fill  = PatternFill(start_color="F3E5F5", end_color="F3E5F5", fill_type="solid")
+
+        col_count = len(df.columns)
+        for col_idx in range(1, col_count + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center")
+
+        for col in ws.columns:
+            max_len = max((len(str(c.value or "")) for c in col), default=10)
+            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max_len + 2, 60)
+
+        last_used_col = df.columns.get_loc("Last Used") + 1
+        for row_idx in range(2, len(df) + 2):
+            if ws.cell(row=row_idx, column=last_used_col).value == "Never recorded":
+                for col_idx in range(1, col_count + 1):
+                    ws.cell(row=row_idx, column=col_idx).fill = never_fill
+
+    return output_path
+
+
+# ---------------------------------------------------------------------------
 # Streamlit UI
 # ---------------------------------------------------------------------------
 
@@ -304,11 +476,15 @@ def main() -> None:
         scan_btn = st.button("Scan Folder", type="primary", use_container_width=True)
 
         st.divider()
+        apps_btn = st.button("Scan Applications", type="secondary", use_container_width=True)
+
+        st.divider()
         st.markdown(
             "**Colour key (Excel)**\n"
             "- Orange = archive candidate\n"
             "- Pink = duplicate\n"
-            "- Yellow = needs review"
+            "- Yellow = needs review\n"
+            "- Purple = never used app"
         )
         st.markdown(
             "**Safety guarantees**\n"
@@ -318,7 +494,7 @@ def main() -> None:
             "- Excel is never overwritten"
         )
 
-    # ── Scan ─────────────────────────────────────────────────────────────────
+    # ── Scans ────────────────────────────────────────────────────────────────
     if scan_btn:
         if not os.path.isdir(folder_path):
             st.error(f"'{folder_path}' is not a valid directory.")
@@ -332,69 +508,139 @@ def main() -> None:
                 st.session_state["scanned_path"] = folder_path
                 st.success(f"Scan complete — {len(df):,} files analysed.")
 
-    # ── Results ───────────────────────────────────────────────────────────────
-    if "audit_df" in st.session_state:
-        df: pd.DataFrame = st.session_state["audit_df"]
+    if apps_btn:
+        with st.spinner("Scanning Applications…"):
+            apps_df = scan_applications()
+        if apps_df.empty:
+            st.warning("No applications found.")
+        else:
+            st.session_state["apps_df"] = apps_df
+            st.success(f"Found {len(apps_df):,} applications.")
 
-        # Summary metrics
-        st.header("Summary")
-        c1, c2, c3, c4, c5 = st.columns(5)
-        c1.metric("Total Files",        f"{len(df):,}")
-        c2.metric("Duplicates",         f"{(df['Duplicate Candidate'] == 'Yes').sum():,}")
-        c3.metric("Archive Candidates", f"{(df['Archive Candidate'] == 'Yes').sum():,}")
-        c4.metric("Needs Review",       f"{(df['Suggested Project'] == 'Needs Review').sum():,}")
-        total_mb = df["File Size (bytes)"].sum() / 1_048_576
-        c5.metric("Total Size",         f"{total_mb:,.1f} MB")
+    # ── Tabs ─────────────────────────────────────────────────────────────────
+    tab_files, tab_apps = st.tabs(["File Audit", "Applications"])
 
-        # Project breakdown chart
-        st.header("Project Breakdown")
-        project_counts = (
-            df["Suggested Project"]
-            .value_counts()
-            .rename_axis("Project")
-            .reset_index(name="Files")
-        )
-        st.bar_chart(project_counts.set_index("Project"))
+    # ── Tab 1: File Audit ────────────────────────────────────────────────────
+    with tab_files:
+        if "audit_df" not in st.session_state:
+            st.info("Enter a folder path in the sidebar and click **Scan Folder** to begin.")
+        else:
+            df: pd.DataFrame = st.session_state["audit_df"]
 
-        # Filters
-        st.header("Filter")
-        f1, f2, f3, f4 = st.columns(4)
-        with f1:
-            proj_filter = st.multiselect(
-                "Project",
-                options=sorted(df["Suggested Project"].unique()),
+            st.subheader("Summary")
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("Total Files",        f"{len(df):,}")
+            c2.metric("Duplicates",         f"{(df['Duplicate Candidate'] == 'Yes').sum():,}")
+            c3.metric("Archive Candidates", f"{(df['Archive Candidate'] == 'Yes').sum():,}")
+            c4.metric("Needs Review",       f"{(df['Suggested Project'] == 'Needs Review').sum():,}")
+            total_mb = df["File Size (bytes)"].sum() / 1_048_576
+            c5.metric("Total Size",         f"{total_mb:,.1f} MB")
+
+            st.subheader("Project Breakdown")
+            project_counts = (
+                df["Suggested Project"]
+                .value_counts()
+                .rename_axis("Project")
+                .reset_index(name="Files")
             )
-        with f2:
-            arch_filter = st.selectbox("Archive Candidate", ["All", "Yes", "No"])
-        with f3:
-            dup_filter  = st.selectbox("Duplicate Candidate", ["All", "Yes", "No"])
-        with f4:
-            type_filter = st.multiselect(
-                "File Type",
-                options=sorted(df["File Type"].unique()),
+            st.bar_chart(project_counts.set_index("Project"))
+
+            st.subheader("Filter")
+            f1, f2, f3, f4 = st.columns(4)
+            with f1:
+                proj_filter = st.multiselect(
+                    "Project",
+                    options=sorted(df["Suggested Project"].unique()),
+                )
+            with f2:
+                arch_filter = st.selectbox("Archive Candidate", ["All", "Yes", "No"])
+            with f3:
+                dup_filter  = st.selectbox("Duplicate Candidate", ["All", "Yes", "No"])
+            with f4:
+                type_filter = st.multiselect(
+                    "File Type",
+                    options=sorted(df["File Type"].unique()),
+                )
+
+            view = df.copy()
+            if proj_filter:
+                view = view[view["Suggested Project"].isin(proj_filter)]
+            if arch_filter != "All":
+                view = view[view["Archive Candidate"] == arch_filter]
+            if dup_filter != "All":
+                view = view[view["Duplicate Candidate"] == dup_filter]
+            if type_filter:
+                view = view[view["File Type"].isin(type_filter)]
+
+            st.caption(f"{len(view):,} files shown")
+            st.dataframe(view, use_container_width=True, hide_index=True)
+
+            if st.button("Save File Audit to Desktop", type="primary"):
+                try:
+                    saved_path = save_excel(df)
+                    st.success(f"Saved: {saved_path}")
+                except Exception as exc:
+                    st.error(f"Export failed: {exc}")
+
+    # ── Tab 2: Applications ───────────────────────────────────────────────────
+    with tab_apps:
+        if "apps_df" not in st.session_state:
+            st.info("Click **Scan Applications** in the sidebar to begin.")
+        else:
+            adf: pd.DataFrame = st.session_state["apps_df"]
+
+            never_count = (adf["Last Used"] == "Never recorded").sum()
+            a1, a2, a3, a4 = st.columns(4)
+            a1.metric("Total Apps",    f"{len(adf):,}")
+            a2.metric("Never Used",    f"{never_count:,}")
+            a3.metric("Total Size",    f"{adf['Size (MB)'].sum():,.0f} MB")
+            a4.metric("Categories",    f"{adf['Category'].nunique():,}")
+
+            st.subheader("By Category")
+            cat_counts = (
+                adf["Category"]
+                .value_counts()
+                .rename_axis("Category")
+                .reset_index(name="Apps")
+            )
+            st.bar_chart(cat_counts.set_index("Category"))
+
+            st.subheader("Filter")
+            af1, af2 = st.columns(2)
+            with af1:
+                cat_filter = st.multiselect(
+                    "Category",
+                    options=sorted(adf["Category"].unique()),
+                )
+            with af2:
+                used_filter = st.selectbox(
+                    "Last Used",
+                    ["All", "Never recorded", "Used at least once"],
+                )
+
+            aview = adf.copy()
+            if cat_filter:
+                aview = aview[aview["Category"].isin(cat_filter)]
+            if used_filter == "Never recorded":
+                aview = aview[aview["Last Used"] == "Never recorded"]
+            elif used_filter == "Used at least once":
+                aview = aview[aview["Last Used"] != "Never recorded"]
+
+            aview_sorted = aview.sort_values(
+                "Last Used",
+                ascending=False,
+                key=lambda s: s.replace("Never recorded", "0000"),
             )
 
-        view = df.copy()
-        if proj_filter:
-            view = view[view["Suggested Project"].isin(proj_filter)]
-        if arch_filter != "All":
-            view = view[view["Archive Candidate"] == arch_filter]
-        if dup_filter != "All":
-            view = view[view["Duplicate Candidate"] == dup_filter]
-        if type_filter:
-            view = view[view["File Type"].isin(type_filter)]
+            st.caption(f"{len(aview_sorted):,} apps shown")
+            st.dataframe(aview_sorted, use_container_width=True, hide_index=True)
 
-        st.subheader(f"Results — {len(view):,} files")
-        st.dataframe(view, use_container_width=True, hide_index=True)
-
-        # Export
-        st.header("Export")
-        if st.button("Save Excel Audit to Desktop", type="primary"):
-            try:
-                saved_path = save_excel(df)
-                st.success(f"Saved: {saved_path}")
-            except Exception as exc:
-                st.error(f"Export failed: {exc}")
+            if st.button("Save Applications Audit to Desktop", type="primary"):
+                try:
+                    saved_path = save_apps_excel(adf)
+                    st.success(f"Saved: {saved_path}")
+                except Exception as exc:
+                    st.error(f"Export failed: {exc}")
 
 
 if __name__ == "__main__":
